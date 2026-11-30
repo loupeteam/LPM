@@ -596,6 +596,47 @@ def getProgramSourceDependencies(programSourcePath):
     return dependencyNames
 
 
+# Collect the Automation Studio libraries (e.g. B&R system libraries) that the
+# libraries inside the given package directories depend on, but that LPM does
+# not install itself. Names keep the casing used in the .lby files.
+def getAsDependencies(packageDirs):
+    managedNames = set()
+    requiredNames = {}
+    for packageDir in packageDirs:
+        packageManifest = os.path.join(packageDir, 'package.json')
+        if not os.path.exists(packageManifest):
+            continue
+        # Projects ship their own libraries and plain npm packages have no .lby files.
+        if getPackageManifestField(packageManifest, ['lpm', 'type']) not in ('library', 'package', 'program'):
+            continue
+        managedNames.add(os.path.basename(os.path.normpath(packageDir)).lower())
+        for name in getPackageManifestField(packageManifest, ['dependencies']) or {}:
+            managedNames.add(name.split('/')[-1].lower())
+        for dirpath, dirnames, filenames in os.walk(packageDir):
+            dirnames[:] = [d for d in dirnames if d != 'node_modules']
+            for filename in filenames:
+                if os.path.splitext(filename)[1].lower() != '.lby':
+                    continue
+                # A library bundled in the same package satisfies its siblings' dependencies.
+                managedNames.add(os.path.basename(dirpath).lower())
+                try:
+                    dependencyNames = ASTools.Library(os.path.join(dirpath, filename)).dependencyNames
+                except Exception:
+                    continue
+                for name in dependencyNames:
+                    requiredNames.setdefault(name.lower(), name)
+    return sorted((name for key, name in requiredNames.items() if key not in managedNames), key=str.lower)
+
+
+# Lowercase names of the libraries already present in the AS project's Logical folder.
+def getProjectLibraryNames(logicalPath='Logical'):
+    libraryNames = set()
+    for dirpath, dirnames, filenames in os.walk(logicalPath):
+        if any(os.path.splitext(f)[1].lower() == '.lby' for f in filenames):
+            libraryNames.add(os.path.basename(dirpath).lower())
+    return libraryNames
+
+
 # Synchronize a package from the node_modules folder into the appropriate directory.
 def syncPackages(packages):
     try:
