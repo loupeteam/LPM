@@ -6,6 +6,10 @@ does read `src/version.json` at module load time, but that's the only
 filesystem touch and it's incidental to the tests themselves.)
 """
 
+import json
+import os
+import sys
+
 import pytest
 
 import LPM
@@ -131,3 +135,94 @@ class TestIsKnownCommand:
     def test_empty_argv(self, parser_and_sub):
         parser, sub = parser_and_sub
         assert LPM._is_known_command(parser, sub, []) is False
+
+
+def _writeLibrary(directory, dependencies, manifest=None):
+    directory.mkdir(parents=True, exist_ok=True)
+    entries = '\n'.join(f'    <Dependency ObjectName="{name}" />' for name in dependencies)
+    (directory / 'Binary.lby').write_text(
+        "<?xml version='1.0' encoding='utf-8'?>\n"
+        '<Library xmlns="http://br-automation.co.at/AS/Library" Version="1.0.0" SubType="Binary">\n'
+        f'  <Files />\n  <Dependencies>\n{entries}\n  </Dependencies>\n</Library>\n'
+    )
+    if manifest is not None:
+        (directory / 'package.json').write_text(json.dumps(manifest))
+
+
+class TestInstallAnnouncesAsDependencies:
+    """`lpm install` names the B&R libraries the installed packages need (issue #10).
+
+    npm and authentication are stubbed; node_modules is laid out the way npm
+    leaves it after installing vartools and its stringext dependency.
+    """
+
+    MESSAGE = 'Automation Studio libraries, which LPM does not install'
+
+    @pytest.fixture
+    def project(self, tmp_path, monkeypatch):
+        (tmp_path / 'package.json').write_text(json.dumps({'name': 'demo', 'dependencies': {}}))
+        modules = tmp_path / 'node_modules' / '@loupeteam'
+        _writeLibrary(
+            modules / 'vartools',
+            ['sys_lib', 'AsBrStr', 'AsBrWStr', 'stringext'],
+            {'name': '@loupeteam/vartools', 'lpm': {'type': 'library'}, 'dependencies': {'@loupeteam/stringext': '*'}},
+        )
+        _writeLibrary(
+            modules / 'stringext',
+            ['astime', 'AsBrStr', 'AsBrWStr'],
+            {'name': '@loupeteam/stringext', 'lpm': {'type': 'library'}, 'dependencies': {}},
+        )
+        _writeLibrary(tmp_path / 'Logical' / 'Libraries' / '_AS' / 'AsBrStr', [])
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(LPM, 'isAuthenticated', lambda: True)
+        monkeypatch.setattr(LPM, 'installPackages', lambda packages, versions: None)
+        return tmp_path
+
+    @staticmethod
+    def _run(monkeypatch, *args):
+        monkeypatch.setattr(sys, 'argv', ['lpm.py', '--nocolor', 'install', *args])
+        LPM.main()
+
+    def test_lists_as_libraries_missing_from_the_project(self, project, monkeypatch, capsys):
+        self._run(monkeypatch, 'vartools')
+        out = capsys.readouterr().out
+        assert self.MESSAGE in out
+        assert '  AsBrWStr, astime, sys_lib\n' in out
+
+    def test_install_without_arguments_uses_package_json(self, project, monkeypatch, capsys):
+        (project / 'package.json').write_text(json.dumps({'dependencies': {'@loupeteam/vartools': '*'}}))
+        self._run(monkeypatch)
+        assert '  AsBrWStr, astime, sys_lib\n' in capsys.readouterr().out
+
+    def test_silent_when_project_already_has_them(self, project, monkeypatch, capsys):
+        for name in ('astime', 'AsBrWStr', 'sys_lib'):
+            _writeLibrary(project / 'Logical' / 'Libraries' / '_AS' / name, [])
+        self._run(monkeypatch, 'vartools')
+        out = capsys.readouterr().out
+        assert 'Operation completed successfully.' in out
+        assert self.MESSAGE not in out
+
+    def test_failed_npm_install_does_not_announce(self, project, monkeypatch, capsys):
+        def failingInstall(packages, versions):
+            raise RuntimeError('npm failed')
+
+        monkeypatch.setattr(LPM, 'installPackages', failingInstall)
+        self._run(monkeypatch, 'vartools')
+        assert self.MESSAGE not in capsys.readouterr().out
+
+    def test_source_install_reads_the_cloned_source(self, project, monkeypatch, capsys):
+        sourcePath = os.path.join('.', 'TempObjects', 'atn', 'src', 'Atn')
+        _writeLibrary(
+            project / sourcePath,
+            ['AsIOTime', 'vartools'],
+            {'name': '@loupeteam/atn', 'lpm': {'type': 'library'}, 'dependencies': {'@loupeteam/vartools': '*'}},
+        )
+
+        def fakeInstallSource(package, version, sourceDependencies):
+            sourceDependencies += ['@loupeteam/vartools', '@loupeteam/stringext']
+            sourceInfo = {package: {'repoPath': '', 'packageSourcePath': sourcePath, 'logicalPath': ''}}
+            (project / 'TempObjects' / 'sourceInfo.json').write_text(json.dumps(sourceInfo))
+
+        monkeypatch.setattr(LPM, 'installSource', fakeInstallSource)
+        self._run(monkeypatch, '--source', 'atn')
+        assert '  AsBrWStr, AsIOTime, astime, sys_lib\n' in capsys.readouterr().out

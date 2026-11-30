@@ -319,14 +319,19 @@ def cmd_install(args):
             deps = getPackageManifestField('package.json', ['dependencies']) or {}
             packages = list(deps.keys())
         # Move packages from the node_modules folder into the project/main directory.
-        syncPackages(getAllDependencies(packages))
+        installedPackages = getAllDependencies(packages)
+        syncPackages(installedPackages)
         sourceDependencies = []
+        installedPackageDirs = [os.path.join('node_modules', p) for p in installedPackages]
     else:
         if packages:
             print('Attempting to install source for ' + ', '.join(args.packages) + '...')
         sourceDependencies = []
         for package, packageVersion in zip(packages, packageVersions):
             installSource(package, packageVersion, sourceDependencies)
+        sourceInfo = getJsonData(os.path.join('.', 'TempObjects', 'sourceInfo.json'))
+        installedPackageDirs = [sourceInfo[p]['packageSourcePath'] for p in packages if p in sourceInfo]
+        installedPackageDirs += [os.path.join('node_modules', p) for p in sourceDependencies]
 
     # Deploy relevant objects to cpu.sw.
     deploymentConfigs = getPackageManifestField('package.json', ['lpmConfig', 'deploymentConfigs'])
@@ -342,6 +347,7 @@ def cmd_install(args):
                 # Then deploy all of its dependencies.
                 deployPackages(config, sourceDependencies)
     cprint('Operation completed successfully.', 'green')
+    _announce_as_dependencies(installedPackageDirs)
     for package in packages:
         packageManifestPath = os.path.join('node_modules', package, 'package.json')
         if os.path.exists(packageManifestPath):
@@ -354,6 +360,21 @@ def cmd_install(args):
             "You will need to do this manually, or you can configure deployment targets with the 'lpm configure' command.",
             'yellow',
         )
+
+
+def _announce_as_dependencies(packageDirs):
+    # LPM only installs Loupe packages, so B&R libraries they need would otherwise
+    # only surface later as build errors in Automation Studio.
+    projectLibraries = getProjectLibraryNames()
+    missing = [name for name in getAsDependencies(packageDirs) if name.lower() not in projectLibraries]
+    if missing:
+        cprint(
+            'The installed packages depend on these Automation Studio libraries, which LPM does not install '
+            'and which were not found in this project:',
+            'yellow',
+        )
+        cprint('  ' + ', '.join(missing), 'yellow')
+        cprint('Add them to the project in Automation Studio before building.', 'yellow')
 
 
 def cmd_uninstall(args):
