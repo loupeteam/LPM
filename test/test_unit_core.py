@@ -5,6 +5,7 @@ GitHub, or Automation Studio.
 """
 
 import json
+import os
 from unittest.mock import patch
 
 import pytest
@@ -255,3 +256,95 @@ class TestGetAllDependencies:
         result = lpm_core.getAllDependencies(['@a/hmi'])
         # Returns the original input untouched, not the walked tree.
         assert result == ['@a/hmi']
+
+
+def _writeLby(directory, dependencies, fileName='Binary.lby'):
+    # Mirrors the .lby layout of the libraries LPM publishes (see e.g. vartools).
+    directory.mkdir(parents=True, exist_ok=True)
+    entries = '\n'.join(f'    <Dependency ObjectName="{name}" />' for name in dependencies)
+    (directory / fileName).write_text(
+        "<?xml version='1.0' encoding='utf-8'?>\n"
+        '<Library xmlns="http://br-automation.co.at/AS/Library" Version="1.0.0" SubType="Binary">\n'
+        '  <Files />\n'
+        f'  <Dependencies>\n{entries}\n  </Dependencies>\n'
+        '</Library>\n'
+    )
+
+
+class TestGetAsDependencies:
+    """getAsDependencies reports the B&R libraries an installed package needs
+    but LPM does not install (issue #10)."""
+
+    @staticmethod
+    def _writePackage(root, packageName, manifest, dependencies=None):
+        packageDir = root / 'node_modules' / packageName
+        packageDir.mkdir(parents=True, exist_ok=True)
+        (packageDir / 'package.json').write_text(json.dumps(manifest))
+        if dependencies is not None:
+            _writeLby(packageDir, dependencies)
+        return os.path.join('node_modules', packageName)
+
+    def test_reports_as_libraries_and_skips_loupe_dependencies(self, tmp_path, monkeypatch):
+        vartools = self._writePackage(
+            tmp_path,
+            '@loupeteam/vartools',
+            {'lpm': {'type': 'library'}, 'dependencies': {'@loupeteam/stringext': '*'}},
+            ['sys_lib', 'AsBrStr', 'AsBrWStr', 'stringext'],
+        )
+        monkeypatch.chdir(tmp_path)
+        assert lpm_core.getAsDependencies([vartools]) == ['AsBrStr', 'AsBrWStr', 'sys_lib']
+
+    def test_dedupes_across_packages_case_insensitively(self, tmp_path, monkeypatch):
+        logthat = self._writePackage(
+            tmp_path,
+            '@loupeteam/logthat',
+            {'lpm': {'type': 'library'}, 'dependencies': {'@loupeteam/stringext': '*'}},
+            ['ArEventLog', 'AsBrStr', 'StringExt'],
+        )
+        stringext = self._writePackage(
+            tmp_path, '@loupeteam/stringext', {'lpm': {'type': 'library'}}, ['astime', 'asbrstr']
+        )
+        monkeypatch.chdir(tmp_path)
+        assert lpm_core.getAsDependencies([logthat, stringext]) == ['ArEventLog', 'AsBrStr', 'astime']
+
+    def test_installed_loupe_package_is_not_reported_without_manifest_entry(self, tmp_path, monkeypatch):
+        # A dependency installed alongside (e.g. a transitive one) counts as managed.
+        atn = self._writePackage(tmp_path, '@loupeteam/atn', {'lpm': {'type': 'library'}}, ['vartools', 'sys_lib'])
+        vartools = self._writePackage(tmp_path, '@loupeteam/vartools', {'lpm': {'type': 'library'}}, [])
+        monkeypatch.chdir(tmp_path)
+        assert lpm_core.getAsDependencies([atn, vartools]) == ['sys_lib']
+
+    def test_finds_libraries_nested_inside_a_package(self, tmp_path, monkeypatch):
+        package = self._writePackage(tmp_path, '@loupeteam/machine', {'lpm': {'type': 'package'}})
+        _writeLby(tmp_path / package / 'Libraries' / 'MachLib', ['AsIOTime', 'HelperLib'])
+        _writeLby(tmp_path / package / 'Libraries' / 'HelperLib', ['sys_lib'], fileName='ANSIC.lby')
+        monkeypatch.chdir(tmp_path)
+        assert lpm_core.getAsDependencies([package]) == ['AsIOTime', 'sys_lib']
+
+    def test_ignores_projects_and_plain_npm_packages(self, tmp_path, monkeypatch):
+        project = self._writePackage(tmp_path, '@loupeteam/starter', {'lpm': {'type': 'project'}}, ['sys_lib'])
+        plain = self._writePackage(tmp_path, 'express', {}, ['sys_lib'])
+        monkeypatch.chdir(tmp_path)
+        assert lpm_core.getAsDependencies([project, plain]) == []
+
+    def test_skips_missing_manifest_and_unreadable_lby(self, tmp_path, monkeypatch):
+        broken = self._writePackage(tmp_path, '@loupeteam/broken', {'lpm': {'type': 'library'}})
+        (tmp_path / broken / 'Binary.lby').write_text('<not xml')
+        monkeypatch.chdir(tmp_path)
+        assert lpm_core.getAsDependencies([broken, os.path.join('node_modules', '@loupeteam', 'gone')]) == []
+
+    def test_no_packages(self):
+        assert lpm_core.getAsDependencies([]) == []
+
+
+class TestGetProjectLibraryNames:
+    def test_collects_library_folders_under_logical(self, tmp_path, monkeypatch):
+        _writeLby(tmp_path / 'Logical' / 'Libraries' / '_AS' / 'AsBrStr', [], fileName='binary.lby')
+        _writeLby(tmp_path / 'Logical' / 'Libraries' / 'Loupe' / 'vartools', [])
+        (tmp_path / 'Logical' / 'Program').mkdir(parents=True)
+        monkeypatch.chdir(tmp_path)
+        assert lpm_core.getProjectLibraryNames() == {'asbrstr', 'vartools'}
+
+    def test_missing_logical_folder_returns_empty(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        assert lpm_core.getProjectLibraryNames() == set()
