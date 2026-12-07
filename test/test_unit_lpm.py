@@ -226,3 +226,20 @@ class TestInstallAnnouncesAsDependencies:
         monkeypatch.setattr(LPM, 'installSource', fakeInstallSource)
         self._run(monkeypatch, '--source', 'atn')
         assert '  AsBrWStr, AsIOTime, astime, sys_lib\n' in capsys.readouterr().out
+
+    def test_source_install_without_packages_does_not_crash(self, project, monkeypatch, capsys):
+        # No TempObjects folder exists yet, so sourceInfo.json cannot be created.
+        self._run(monkeypatch, '--source')
+        out = capsys.readouterr().out
+        assert 'Operation completed successfully.' in out
+        assert self.MESSAGE not in out
+        assert not (project / 'TempObjects').exists()
+
+    def test_malformed_manifest_does_not_fail_the_install(self, project, monkeypatch, capsys):
+        (project / 'node_modules' / '@loupeteam' / 'stringext' / 'package.json').write_text('{not json')
+        monkeypatch.setattr(LPM, 'syncPackages', lambda packages: None)
+        monkeypatch.setattr(LPM, 'getAllDependencies', lambda packages: ['@loupeteam/vartools', '@loupeteam/stringext'])
+        self._run(monkeypatch, 'vartools')
+        out = capsys.readouterr().out
+        assert 'Operation completed successfully.' in out
+        assert 'Could not check' in out

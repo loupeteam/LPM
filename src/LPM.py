@@ -329,8 +329,11 @@ def cmd_install(args):
         sourceDependencies = []
         for package, packageVersion in zip(packages, packageVersions):
             installSource(package, packageVersion, sourceDependencies)
-        sourceInfo = getJsonData(os.path.join('.', 'TempObjects', 'sourceInfo.json'))
-        installedPackageDirs = [sourceInfo[p]['packageSourcePath'] for p in packages if p in sourceInfo]
+        installedPackageDirs = []
+        # sourceInfo.json lives in TempObjects, which only exists once a source install has run.
+        if packages:
+            sourceInfo = getJsonData(os.path.join('.', 'TempObjects', 'sourceInfo.json'))
+            installedPackageDirs = [sourceInfo[p]['packageSourcePath'] for p in packages if p in sourceInfo]
         installedPackageDirs += [os.path.join('node_modules', p) for p in sourceDependencies]
 
     # Deploy relevant objects to cpu.sw.
@@ -339,7 +342,7 @@ def cmd_install(args):
         print('Deploying ' + ', '.join(packages) + ' to the following configurations: ' + ', '.join(deploymentConfigs))
         for config in deploymentConfigs:
             if not args.source:
-                deployPackages(config, getAllDependencies(packages))
+                deployPackages(config, installedPackages)
             else:
                 # TODO: this split below may not be necessary, TBD.
                 # For case of source, deploy the source first.
@@ -365,8 +368,16 @@ def cmd_install(args):
 def _announce_as_dependencies(packageDirs):
     # LPM only installs Loupe packages, so B&R libraries they need would otherwise
     # only surface later as build errors in Automation Studio.
-    projectLibraries = getProjectLibraryNames()
-    missing = [name for name in getAsDependencies(packageDirs) if name.lower() not in projectLibraries]
+    # Known limits: libraries referenced into the project from outside Logical/
+    # are not seen, and a library whose name differs from its npm package name
+    # is matched only through package.json dependencies.
+    # The install has already succeeded, so a failure here must not fail it.
+    try:
+        projectLibraries = getProjectLibraryNames()
+        missing = [name for name in getAsDependencies(packageDirs) if name.lower() not in projectLibraries]
+    except Exception as e:
+        cprint(f'Could not check the Automation Studio libraries the installed packages need: {e}', 'yellow')
+        return
     if missing:
         cprint(
             'The installed packages depend on these Automation Studio libraries, which LPM does not install '
